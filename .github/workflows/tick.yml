@@ -6,6 +6,9 @@ on:
 concurrency:
   group: desk-tick
   cancel-in-progress: false
+permissions:
+  actions: write
+  contents: read
 jobs:
   tick:
     runs-on: ubuntu-latest
@@ -16,12 +19,45 @@ jobs:
           APP_TOKEN: ${{ secrets.DESK_APP_API_KEY }}
           INGEST_TOKEN: ${{ secrets.DESK_INGEST_TOKEN }}
         run: |
+          # Transient errors (network blips, 5xx, timeouts) are logged and retried; they never end the loop.
           end=$((SECONDS + 1200))
+          fails=0
+          ok=0
           while [ $SECONDS -lt $end ]; do
             code=$(curl -s -o out.json -w "%{http_code}" -m 90 -X POST \
               "https://memecoin-desk-852f.apps.grok.bot/api/tick?hold_sec=50" \
               -H "x-cursor-app-token: $APP_TOKEN" \
-              -H "Authorization: Bearer $INGEST_TOKEN" || echo 000)
-            echo "$(date -u +%FT%TZ) HTTP $code $(head -c 200 out.json 2>/dev/null)"
-            sleep 8
+              -H "Authorization: Bearer $INGEST_TOKEN" 2>/dev/null) || code=000
+            echo "$(date -u +%FT%TZ) HTTP $code $(head -c 300 out.json 2>/dev/null)"
+            if [ "$code" = "200" ]; then
+              ok=$((ok + 1)); fails=0; sleep 8
+            else
+              fails=$((fails + 1))
+              if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+                echo "::warning::tick rejected with HTTP $code (check secrets)"
+              fi
+              back=$((fails * 10)); [ $back -gt 60 ] && back=60
+              sleep $back
+            fi
           done
+          echo "ticks ok=$ok"
+      - name: Start the next run so the desk keeps ticking even if the schedule is skipped
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            queued=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tick.yml/runs?per_page=30" \
+              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID) | select(.status == \"queued\" or .status == \"pending\" or .status == \"waiting\" or .status == \"requested\")] | length" 2>/dev/null) || queued=""
+            echo "attempt $attempt: other queued runs = ${queued:-unknown}"
+            if [ "$queued" = "0" ]; then
+              if gh workflow run tick.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
+                echo "queued the next run"; exit 0
+              fi
+            elif [ -n "$queued" ]; then
+              echo "a follow-up run is already queued; not adding another"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::could not queue the next run; the 5-minute schedule is the fallback"
+          exit 0
