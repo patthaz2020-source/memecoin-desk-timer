@@ -1,0 +1,27 @@
+name: Desk tick
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: desk-tick
+  cancel-in-progress: false
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Nudge the paper desk about every minute for ~20 minutes
+        env:
+          APP_TOKEN: ${{ secrets.DESK_APP_API_KEY }}
+          INGEST_TOKEN: ${{ secrets.DESK_INGEST_TOKEN }}
+        run: |
+          end=$((SECONDS + 1200))
+          while [ $SECONDS -lt $end ]; do
+            code=$(curl -s -o out.json -w "%{http_code}" -m 90 -X POST \
+              "https://memecoin-desk-852f.apps.grok.bot/api/tick?hold_sec=50" \
+              -H "x-cursor-app-token: $APP_TOKEN" \
+              -H "Authorization: Bearer $INGEST_TOKEN" || echo 000)
+            echo "$(date -u +%FT%TZ) HTTP $code $(head -c 200 out.json 2>/dev/null)"
+            sleep 8
+          done
